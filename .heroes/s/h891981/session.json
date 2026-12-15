@@ -1,1 +1,1 @@
-{"phase": "running", "engine": "opencode", "model": "nvidia/nemotron-3-ultra-550b-a55b:free", "updated": 1797325912, "events": [{"id": 1, "kind": "think", "text": "المشغّل بدأ — تهيئة البيئة", "at": 1797325912}], "step": "بدء"}
+{"phase": "running", "engine": "opencode", "model": "nvidia/nemotron-3-ultra-550b-a55b:free", "updated": 1797325914, "events": [{"id": 1, "kind": "think", "text": "المشغّل بدأ — تهيئة البيئة", "at": 1797325912}, {"id": 2, "kind": "think", "text": "/home/runner/.heroes/npm/bin/opencode", "at": 1797325914}], "step": "opencode شغّال"}
