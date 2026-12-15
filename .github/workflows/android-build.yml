@@ -1,0 +1,136 @@
+name: android-build
+# بناء APK بدون Gradle: aapt2 + javac + d8 + apksigner مباشرة.
+# الرنر بتاع GitHub Actions بييجي عليه Android SDK كامل في
+# /usr/local/lib/android/sdk — مفيش داعي لـsdkmanager ولا gradle wrapper،
+# وكان ده سبب فشل القالب القديم (gradlew + sdkmanager مش متاحين دايمًا).
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: تحديد SDK
+        run: |
+          set -e
+          for c in "$ANDROID_HOME" "$ANDROID_SDK_ROOT" /usr/local/lib/android/sdk "$HOME/Android/Sdk"; do
+            if [ -n "$c" ] && [ -d "$c" ]; then SDK="$c"; break; fi
+          done
+          if [ -z "${SDK:-}" ]; then echo "❌ مفيش Android SDK على الرنر"; exit 1; fi
+          BT="$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1)"
+          PL="$(ls -d "$SDK"/platforms/android-* 2>/dev/null | sort -V | tail -1)"
+          if [ -z "$BT" ] || [ -z "$PL" ]; then echo "❌ SDK ناقص: build-tools أو platform"; exit 1; fi
+          echo "SDK=$SDK"     >> "$GITHUB_ENV"
+          echo "BT=$BT"       >> "$GITHUB_ENV"
+          echo "PLATFORM=$PL/android.jar" >> "$GITHUB_ENV"
+          echo "استخدمنا: $SDK"
+          echo "build-tools: $BT"
+          echo "platform:    $PL"
+
+      - name: بناء بدون Gradle
+        run: |
+          set -e
+          rm -rf out && mkdir -p out/gen out/classes out/dex
+          MAN="AndroidManifest.xml"
+          if [ ! -f "$MAN" ]; then
+            MAN="$(find . -name AndroidManifest.xml -not -path './.git/*' | head -1)"
+          fi
+          [ -n "$MAN" ] && [ -f "$MAN" ] || { echo "❌ مفيش AndroidManifest.xml"; exit 1; }
+          ROOT="$(dirname "$MAN")"
+          echo "المشروع في: $ROOT"
+
+          # فحص صحّة الكود قبل أي حاجة: لو الكود بيستخدم R.* من غير موارد
+          # أو كلاس مش موجود، نفشل بسرعة برسالة واضحة بدل ما نضيّع دقيقة.
+          if [ -d "$ROOT/src" ]; then
+            BAD=$(grep -rn "R\.\(layout\|id\|drawable\|mipmap\)\." "$ROOT/src" 2>/dev/null | head -3 || true)
+            if [ -n "$BAD" ]; then
+              echo "❌ الكود بيشاور على موارد مش موجودة:"
+              echo "$BAD"
+              echo "الحل: استخدم Canvas/أشكال مرسومة بدل ملفات XML أو أضف مجلد res."
+              exit 1
+            fi
+          fi
+
+          # موارد (اختياري — مش كل مشروع فيه res/)
+          RESZIP=""
+          if [ -d "$ROOT/res" ]; then
+            "$BT/aapt2" compile --dir "$ROOT/res" -o out/res.zip
+            RESZIP="out/res.zip"
+          fi
+
+          # أصول (اختياري)
+          AOPT=""
+          if [ -d "$ROOT/assets" ]; then AOPT="-A $ROOT/assets"; fi
+
+          "$BT/aapt2" link -o out/base.apk \
+            -I "$PLATFORM" \
+            --manifest "$MAN" \
+            $RESZIP $AOPT \
+            --java out/gen \
+            --min-sdk-version 23 --target-sdk-version 34 \
+            --version-code 1 --version-name 1.0
+
+          # مصادر جافا (لو المشروع Kotlin: نضيف الخطوة تحت)
+          if [ -d "$ROOT/src" ]; then
+            find "$ROOT/src" out/gen -name '*.java' > out/sources.txt 2>/dev/null || true
+          else
+            find . -path ./.git -prune -o -name '*.java' -print > out/sources.txt
+          fi
+          if [ -s out/sources.txt ]; then
+            # source 11: الموديلات بتكتب lambdas (->) وميثود ريفرنس،
+            # وjavac بـ8 كان بيرفضها وd8 يطلع «Unable to find method metafactory».
+            # مع target 11 ممنوع -bootclasspath — بنستخدم --release 11 + android.jar في الـclasspath.
+            javac -nowarn --release 11 -classpath "$PLATFORM" -encoding UTF-8 \
+              -d out/classes @out/sources.txt
+            find out/classes -name '*.class' > out/classes.txt
+            java -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 \
+              --release --min-api 23 --lib "$PLATFORM" --output out/dex @out/classes.txt
+            cp out/base.apk out/unsigned.apk
+            (cd out/dex && zip -q -X ../unsigned.apk classes.dex)
+          else
+            cp out/base.apk out/unsigned.apk
+          fi
+
+          "$BT/zipalign" -f -p 4 out/unsigned.apk out/aligned.apk
+
+          # توقيع بمفتاح مؤقت (الـAPK يبقى قابل للتثبيت فورًا)
+          keytool -genkeypair -keystore out/tmp.jks -storepass android -keypass android \
+            -alias a -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname 'CN=Heroes Build' >/dev/null 2>&1
+          "$BT/apksigner" sign --ks out/tmp.jks --ks-pass pass:android --key-pass pass:android \
+            --ks-key-alias a --out out/app.apk out/aligned.apk
+          "$BT/apksigner" verify out/app.apk
+          ls -la out/app.apk
+
+      - name: رفع الـAPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: out/app.apk
+          if-no-files-found: error
+
+      - name: نشر Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="v1.$(date +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" out/app.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "APK $TAG" \
+            --notes "APK مبني وموقّع تلقائيًا بواسطة HEROESGPT." \
+            --latest

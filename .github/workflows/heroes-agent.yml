@@ -1,0 +1,91 @@
+name: heroes-agent
+run-name: heroes ${{ inputs.engine }} / ${{ inputs.sess }}
+on:
+  workflow_dispatch:
+    inputs:
+      sess:
+        description: session id
+        required: true
+      engine:
+        description: engine id
+        required: true
+      model:
+        description: model id
+        required: true
+      task:
+        description: task text
+        required: true
+      mode:
+        description: build or plan
+        required: false
+        default: build
+      hist:
+        description: previous turns as text
+        required: false
+        default: ''
+      chat:
+        description: conversation id for history
+        required: false
+        default: ''
+permissions:
+  contents: write
+concurrency:
+  # لكل جلسة مجموعتها: رسايل متتالية مابقتش تلغي بعضها، وكل واحدة بتخلص لوحدها
+  group: heroes-agent-${{ inputs.sess }}
+  cancel-in-progress: false
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    # الوكيل بيسيب ٢٥ دقيقة + تثبيت وحفظ — سقف ٦٠ دقيقة كفاية،
+    # وكان ٩٠ بيسيب جلسات معلقة فوق اللازم لما الـjob يعلق.
+    timeout-minutes: 60
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: setup python
+        if: contains(fromJSON('["aider","openhands","mini","goose"]'), inputs.engine)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: setup node
+        if: contains(fromJSON('["opencode","qwen","cline","crush","pi","continue","xcode"]'), inputs.engine)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: أسبوع الكاش
+        id: wk
+        run: echo "w=$(date +%Y-%V)" >> "$GITHUB_OUTPUT"
+      - name: استرجاع الوكيل من الكاش
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.heroes/npm
+            ~/.local
+            ~/.cache/pip
+            ~/.cache/opencode
+            ~/.local/share/opencode
+            ~/.local/state/opencode
+          key: heroes-agent-${{ runner.os }}-${{ inputs.engine }}-v3-${{ steps.wk.outputs.w }}
+          restore-keys: |
+            heroes-agent-${{ runner.os }}-${{ inputs.engine }}-v3-
+      - name: إعداد الوكيل
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SESS: ${{ inputs.sess }}
+          ENGINE: ${{ inputs.engine }}
+        run: python3 .heroes/runner.py --setup
+      - name: تشغيل الوكيل
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SESS: ${{ inputs.sess }}
+          ENGINE: ${{ inputs.engine }}
+          MODEL: ${{ inputs.model }}
+          TASK: ${{ inputs.task }}
+          MODE: ${{ inputs.mode }}
+          HIST: ${{ inputs.hist }}
+          CHAT: ${{ inputs.chat }}
+        run: python3 .heroes/runner.py
